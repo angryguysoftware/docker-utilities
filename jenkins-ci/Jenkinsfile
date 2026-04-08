@@ -1,0 +1,175 @@
+pipeline {
+    agent any
+
+    parameters {
+        choice(
+            name: 'FLAVOR',
+            choices: ['dev', 'prod'],
+            description: 'Application flavor'
+        )
+        choice(
+            name: 'BUILD_TYPE',
+            choices: ['debug', 'release'],
+            description: 'Build type'
+        )
+    }
+
+    environment {
+        ANDROID_HOME = '/opt/android-sdk'
+        GRADLE_USER_HOME = '/var/jenkins_home/.gradle'
+        // TODO: set SM_ANDROID_MODULES_REPO_URL as a Jenkins global env var,
+        // or replace the placeholder below with the actual repo URL
+        SM_MODULES_REPO = "${env.SM_ANDROID_MODULES_REPO_URL ?: 'https://github.com/YOUR_ORG/SMAndroidModules.git'}"
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                // Checkout main project into SportsMatching-Android/ so that
+                // ../SMAndroidModules resolves correctly for the composite build
+                dir('SportsMatching-Android') {
+                    checkout scm
+                }
+                dir('SMAndroidModules') {
+                    git(
+                        branch: 'main',
+                        url: env.SM_MODULES_REPO,
+                        credentialsId: 'github-credentials'
+                    )
+                }
+            }
+        }
+
+        stage('Setup') {
+            steps {
+                dir('SportsMatching-Android') {
+                    // Inject secrets into local.properties (never commit this file)
+                    withCredentials([
+                        string(credentialsId: 'MAPS_API_KEY', variable: 'MAPS_API_KEY'),
+                        string(credentialsId: 'GOOGLE_WEB_CLIENT_ID', variable: 'GOOGLE_WEB_CLIENT_ID')
+                    ]) {
+                        sh '''
+                            cat > local.properties << EOF
+sdk.dir=${ANDROID_HOME}
+MAPS_API_KEY=${MAPS_API_KEY}
+GOOGLE_WEB_CLIENT_ID=${GOOGLE_WEB_CLIENT_ID}
+DEV_API_BASE_URL=https://dev.skuadup.com/
+PROD_API_BASE_URL=https://api.skuadup.com/
+EOF
+                        '''
+                    }
+
+                    // Inject google-services.json (stored as Jenkins secret file)
+                    withCredentials([
+                        file(credentialsId: 'GOOGLE_SERVICES_JSON', variable: 'GOOGLE_SERVICES_JSON_FILE')
+                    ]) {
+                        sh 'cp "${GOOGLE_SERVICES_JSON_FILE}" app/google-services.json'
+                    }
+
+                    sh 'chmod +x gradlew'
+                }
+            }
+        }
+
+        // Only runs for release builds — requires keystore stored in Jenkins credentials
+        stage('Configure Signing') {
+            when {
+                expression { params.BUILD_TYPE == 'release' }
+            }
+            steps {
+                dir('SportsMatching-Android') {
+                    withCredentials([
+                        file(credentialsId: 'ANDROID_KEYSTORE', variable: 'KEYSTORE_FILE'),
+                        string(credentialsId: 'ANDROID_KEYSTORE_PASSWORD', variable: 'KEYSTORE_PASSWORD'),
+                        string(credentialsId: 'ANDROID_KEY_ALIAS', variable: 'KEY_ALIAS'),
+                        string(credentialsId: 'ANDROID_KEY_PASSWORD', variable: 'KEY_PASSWORD')
+                    ]) {
+                        sh 'cp "${KEYSTORE_FILE}" app/release.keystore'
+                        // These properties are read by the signing config in build.gradle.kts
+                        sh '''
+                            cat >> local.properties << EOF
+KEYSTORE_FILE=release.keystore
+KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}
+KEY_ALIAS=${KEY_ALIAS}
+KEY_PASSWORD=${KEY_PASSWORD}
+EOF
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Unit Tests') {
+            steps {
+                dir('SportsMatching-Android') {
+                    script {
+                        def flavor = params.FLAVOR.capitalize()
+                        def buildType = params.BUILD_TYPE.capitalize()
+                        sh "./gradlew test${flavor}${buildType}UnitTest"
+                    }
+                }
+            }
+            post {
+                always {
+                    junit(
+                        testResults: 'SportsMatching-Android/**/build/test-results/**/*.xml',
+                        allowEmptyResults: true
+                    )
+                }
+            }
+        }
+
+        stage('Lint') {
+            steps {
+                dir('SportsMatching-Android') {
+                    script {
+                        def flavor = params.FLAVOR.capitalize()
+                        def buildType = params.BUILD_TYPE.capitalize()
+                        sh "./gradlew lint${flavor}${buildType}"
+                    }
+                }
+            }
+            post {
+                always {
+                    recordIssues(
+                        tools: [androidLintParser(
+                            pattern: 'SportsMatching-Android/**/build/reports/lint-results*.xml'
+                        )],
+                        qualityGates: [[threshold: 1, type: 'TOTAL_HIGH', unstable: true]]
+                    )
+                }
+            }
+        }
+
+        stage('Build') {
+            steps {
+                dir('SportsMatching-Android') {
+                    script {
+                        def flavor = params.FLAVOR.capitalize()
+                        def buildType = params.BUILD_TYPE.capitalize()
+                        sh "./gradlew assemble${flavor}${buildType}"
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            archiveArtifacts(
+                artifacts: 'SportsMatching-Android/app/build/outputs/apk/**/*.apk',
+                fingerprint: true,
+                allowEmptyArchive: true
+            )
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

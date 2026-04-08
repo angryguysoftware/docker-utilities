@@ -1,0 +1,9 @@
+git
+github
+workflow-aggregator
+credentials-binding
+junit
+timestamper
+ws-cleanup
+pipeline-stage-view
+warnings-ng
